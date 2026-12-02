@@ -143,6 +143,17 @@ The basic comparisons are:
 * `>=`: greater than or equal to
 * `<=`: less than or equal to
 
+Equality constraints ignore build metadata. For example, `=1.2.3+linux`
+also matches `1.2.3+darwin`. When choosing a specific build in Go, compare
+both the version and its metadata:
+
+```go
+wanted := semver.MustParse("1.2.3+linux")
+candidate := semver.MustParse("1.2.3+darwin")
+sameBuild := wanted.Equal(candidate) && wanted.Metadata() == candidate.Metadata()
+// sameBuild is false.
+```
+
 ### Working With Prerelease Versions
 
 Pre-releases, for those not familiar with them, are used for software releases
