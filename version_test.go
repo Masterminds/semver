@@ -575,6 +575,34 @@ func TestCompareNumericallyEqualIdentifiers(t *testing.T) {
 	}
 }
 
+func TestCompareMultiPartNumericallyEqualIdentifiers(t *testing.T) {
+	// The first identifiers are numerically equal but textually distinct; the
+	// comparison must continue to the later identifiers instead of stopping.
+	a := New(1, 0, 0, "01.9", "")
+	b := New(1, 0, 0, "1.2", "")
+
+	if got, want := a.Compare(b), 1; got != want {
+		t.Errorf("a.Compare(b) = %d, want %d", got, want)
+	}
+	if got, want := b.Compare(a), -1; got != want {
+		t.Errorf("b.Compare(a) = %d, want %d", got, want)
+	}
+	if !a.GreaterThan(b) {
+		t.Error("a.GreaterThan(b) = false, want true")
+	}
+	if !b.LessThan(a) {
+		t.Error("b.LessThan(a) = false, want true")
+	}
+
+	constraint, err := NewConstraint(">=1.0.0-1.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !constraint.Check(a) {
+		t.Errorf("constraint %s should accept %s", constraint, a)
+	}
+}
+
 func TestLessThan(t *testing.T) {
 	tests := []struct {
 		v1       string
