@@ -44,6 +44,11 @@ func NewConstraint(c string) (*Constraints, error) {
 		return nil, ErrConstraintTooLong
 	}
 
+	// An empty constraint is treated as a wildcard, like "*".
+	if strings.TrimSpace(c) == "" {
+		c = "*"
+	}
+
 	// Rewrite - ranges into a comparison operation.
 	c = rewriteRange(c)
 
