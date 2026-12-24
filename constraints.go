@@ -201,6 +201,7 @@ type constraint struct {
 	origfunc string
 
 	// When an x is used as part of the version (e.g., 1.x)
+	majorDirty bool
 	minorDirty bool
 	dirty      bool
 	patchDirty bool
@@ -447,6 +448,7 @@ func newConstraint(op string, cv constraintVersion) (*constraint, error) {
 		}
 	}
 	c.dirty = n < 3
+	c.majorDirty = n == 0
 	c.minorDirty = n == 1
 	c.patchDirty = n == 2
 
@@ -498,6 +500,9 @@ func constraintNotEqual(v *Version, c *constraint, includePre bool) (bool, failR
 	}
 
 	if c.dirty {
+		if c.majorDirty {
+			return false, failEqual
+		}
 		if c.con.Major() != v.Major() {
 			return true, failNone
 		}
