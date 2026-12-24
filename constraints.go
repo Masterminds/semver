@@ -259,6 +259,7 @@ type constraint struct {
 	origfunc string
 
 	// When an x is used as part of the version (e.g., 1.x)
+	majorDirty bool
 	minorDirty bool
 	dirty      bool
 	patchDirty bool
@@ -289,11 +290,13 @@ func parseConstraint(c string) (*constraint, error) {
 		}
 
 		ver := m[2]
+		majorDirty := false
 		minorDirty := false
 		patchDirty := false
 		dirty := false
 		if isX(m[3]) || m[3] == "" {
 			ver = fmt.Sprintf("0.0.0%s", m[6])
+			majorDirty = true
 			dirty = true
 		} else if isX(strings.TrimPrefix(m[4], ".")) || m[4] == "" {
 			minorDirty = true
@@ -314,6 +317,7 @@ func parseConstraint(c string) (*constraint, error) {
 		}
 
 		cs.con = con
+		cs.majorDirty = majorDirty
 		cs.minorDirty = minorDirty
 		cs.patchDirty = patchDirty
 		cs.dirty = dirty
@@ -348,6 +352,10 @@ func constraintNotEqual(v *Version, c *constraint, includePre bool) (bool, error
 	// Exit early if the version has a prerelease but those are to be ignored.
 	if v.Prerelease() != "" && !includePre {
 		return false, fmt.Errorf("%q is a prerelease version and the constraint is only looking for release versions", v)
+	}
+
+	if c.majorDirty {
+		return false, fmt.Errorf("%q is equal to %q", v, c.orig)
 	}
 
 	if c.dirty {
