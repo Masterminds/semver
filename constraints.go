@@ -361,6 +361,13 @@ func constraintNotEqual(v *Version, c *constraint, includePre bool) (bool, error
 		} else if c.con.Patch() != v.Patch() && !c.patchDirty {
 			return true, nil
 		} else if c.patchDirty {
+			// An unqualified patch range excludes every prerelease in that range.
+			// Comparing against an empty constraint prerelease would incorrectly
+			// treat every candidate prerelease as unequal.
+			if c.con.Prerelease() == "" {
+				return false, fmt.Errorf("%q is equal to %q", v, c.orig)
+			}
+
 			// Need to handle prereleases if present
 			if v.Prerelease() != "" || c.con.Prerelease() != "" {
 				eq := comparePrerelease(v.Prerelease(), c.con.Prerelease()) != 0
