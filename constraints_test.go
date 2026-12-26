@@ -1186,6 +1186,42 @@ func TestTextUnmarshalConstraints(t *testing.T) {
 	}
 }
 
+func TestNegatedPatchWildcardPrereleases(t *testing.T) {
+	tests := []struct {
+		constraint string
+		version    string
+		want       bool
+	}{
+		{"!=4.1", "4.1.0-alpha", false},
+		{"!=4.1", "4.1.1-beta", false},
+		{"!=4.1", "4.2.0-alpha", true},
+		{"!=4.1.x", "4.1.0-alpha", false},
+		{"!=4.1.x", "4.1.1-beta", false},
+		{"!=4.1.x", "4.2.0-alpha", true},
+		// A prerelease-qualified constraint retains its existing behavior.
+		{"!=4.1-alpha", "4.1.0", true},
+		{"!=4.1-alpha", "4.1.1-beta", true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.constraint+"/"+tc.version, func(t *testing.T) {
+			constraint, err := NewConstraint(tc.constraint)
+			if err != nil {
+				t.Fatal(err)
+			}
+			constraint.IncludePrerelease = true
+			version := MustParse(tc.version)
+
+			if got := constraint.Check(version); got != tc.want {
+				t.Errorf("Check() = %t, want %t", got, tc.want)
+			}
+			if got, _ := constraint.Validate(version); got != tc.want {
+				t.Errorf("Validate() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 func FuzzNewConstraint(f *testing.F) {
 	testcases := []string{
 		"v1.2.3",
