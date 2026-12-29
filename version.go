@@ -716,8 +716,23 @@ func comparePrePart(s, o string) int {
 	oi, onum := parsePreNum(o)
 	si, snum := parsePreNum(s)
 
-	// The case where both are strings compare the strings
+	// Both parses failed. A digit-only identifier can overflow uint64
+	// only at 20 digits or more, and is still numeric (SemVer 11).
+	// When exactly one parse succeeds, the existing ordering already
+	// puts the in-range number below an overflowing number or a string.
 	if !onum && !snum {
+		if len(s) >= 20 || len(o) >= 20 {
+			soverflow := len(s) >= 20 && containsOnlyNum(s)
+			ooverflow := len(o) >= 20 && containsOnlyNum(o)
+			switch {
+			case soverflow && ooverflow:
+				return compareNumericIdentifiers(s, o)
+			case soverflow:
+				return -1
+			case ooverflow:
+				return 1
+			}
+		}
 		if s > o {
 			return 1
 		}
@@ -734,6 +749,21 @@ func comparePrePart(s, o string) int {
 		return 1
 	}
 	return -1
+}
+
+// compareNumericIdentifiers compares two overflowing numeric identifiers
+// by digit count and then digits. Trim leading zeros for direct callers
+// that bypass validation.
+func compareNumericIdentifiers(s, o string) int {
+	s = strings.TrimLeft(s, "0")
+	o = strings.TrimLeft(o, "0")
+	if len(s) != len(o) {
+		if len(s) < len(o) {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(s, o)
 }
 
 // parsePreNum parses a part of a prerelease as a number. It is false if the part

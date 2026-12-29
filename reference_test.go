@@ -3,6 +3,7 @@ package semver
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"regexp"
 	"strconv"
 	"strings"
@@ -343,6 +344,22 @@ func refComparePrePart(s, o string) int {
 
 	oi, n1 := strconv.ParseUint(o, 10, 64)
 	si, n2 := strconv.ParseUint(s, 10, 64)
+
+	// Intentional correctness change: a digit-only prerelease identifier
+	// above uint64 is still numeric (SemVer 11). Use arbitrary precision
+	// only for this case, independently of the production comparison.
+	odigits, sdigits := refContainsOnly(o, refNum), refContainsOnly(s, refNum)
+	if (n1 != nil && odigits) || (n2 != nil && sdigits) {
+		if !odigits {
+			return -1
+		}
+		if !sdigits {
+			return 1
+		}
+		a, _ := new(big.Int).SetString(s, 10)
+		b, _ := new(big.Int).SetString(o, 10)
+		return a.Cmp(b)
+	}
 
 	// The case where both are strings compare the strings
 	if n1 != nil && n2 != nil {
