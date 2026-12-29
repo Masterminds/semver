@@ -9,8 +9,12 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # actions: write lets the scheduled run delete the old fuzz cache.
+    permissions:
+      contents: read
+      actions: write
     env:
-      cache-key: fuzzing
+      CACHE_KEY: fuzzing
     steps:
     - name: Install Go
       uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
@@ -20,7 +24,7 @@ jobs:
         # warning is presented on each run. Disabling the Go cache and caching
         # the go-build cache separately for fuzzing.
         cache: false
-        go-version: "1.26"
+        go-version: "1.27"
     # The cache path may be different on different runners. GitHub may change
     # this in the future. So, we dynamically fetch it.
     - name: Get Go Cache Paths
@@ -33,16 +37,14 @@ jobs:
       uses: actions/cache/restore@2c8a9bd7457de244a408f35966fab2fb45fda9c8 # v6.0.0
       with:
         path: ${{ steps.go-cache-paths.outputs.go-build }}
-        key: ${{ env.cache-key }}
+        key: ${{ env.CACHE_KEY }}
     - name: Fuzz
       run: make fuzz
     # Cannot overwrite the existing cache (id's are immutable) so we delete it.
     - name: Delete Previous Cache
-      if: ${{ steps.cache-restore.outputs.cache-hit }}
+      if: ${{ github.event_name == 'schedule' && steps.cache-restore.outputs.cache-hit == 'true' }}
       continue-on-error: true
-      run: |
-        gh extension install actions/gh-actions-cache
-        gh actions-cache delete "${{ env.cache-key }}" --confirm
+      run: gh cache delete "$CACHE_KEY" --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF"
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     # Saving the cache so that Fuzz testing can be additive to previous fuzz testing.
@@ -50,4 +52,4 @@ jobs:
       uses: actions/cache/save@2c8a9bd7457de244a408f35966fab2fb45fda9c8 # v6.0.0
       with:
         path: ${{ steps.go-cache-paths.outputs.go-build }}
-        key: ${{ env.cache-key }}
+        key: ${{ env.CACHE_KEY }}

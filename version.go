@@ -1,21 +1,14 @@
 package semver
 
 import (
-	"bytes"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
-	"regexp"
 	"strconv"
 	"strings"
 )
-
-// The compiled version of the regex created at init() is cached here so it
-// only needs to be created once.
-var versionRegex *regexp.Regexp
-var looseVersionRegex *regexp.Regexp
 
 // CoerceNewVersion sets if leading 0's are allowd in the version part. Leading 0's are
 // not allowed in a valid semantic version. When set to true, NewVersion will coerce
@@ -65,19 +58,6 @@ var (
 // against unbounded input causing excessive memory allocations during parsing.
 const MaxVersionLen = 256
 
-// semVerRegex is the regular expression used to parse a semantic version.
-// This is not the official regex from the semver spec. It has been modified to allow for loose handling
-// where versions like 2.1 are detected.
-const semVerRegex string = `v?(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?(?:\.(0|[1-9]\d*))?` +
-	`(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?` +
-	`(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?`
-
-// looseSemVerRegex is a regular expression that lets invalid semver expressions through
-// with enough detail that certain errors can be checked for.
-const looseSemVerRegex string = `v?([0-9]+)(\.[0-9]+)?(\.[0-9]+)?` +
-	`(-([0-9A-Za-z\-]+(\.[0-9A-Za-z\-]+)*))?` +
-	`(\+([0-9A-Za-z\-]+(\.[0-9A-Za-z\-]+)*))?`
-
 // Version represents a single semantic version.
 type Version struct {
 	major, minor, patch uint64
@@ -86,93 +66,90 @@ type Version struct {
 	original            string
 }
 
-func init() {
-	versionRegex = regexp.MustCompile("^" + semVerRegex + "$")
-	looseVersionRegex = regexp.MustCompile("^" + looseSemVerRegex + "$")
-}
-
-const (
-	num     string = "0123456789"
-	allowed string = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-" + num
-)
-
 // StrictNewVersion parses a given version and returns an instance of Version or
 // an error if unable to parse the version. Only parses valid semantic versions.
 // Performs checking that can find errors within the version.
 // If you want to coerce a version such as 1 or 1.2 and parse it as the 1.x
 // releases of semver did, use the NewVersion() function.
 func StrictNewVersion(v string) (*Version, error) {
+	// The parsing is in a separate method to keep this function small enough to
+	// be inlined. See the note in NewVersion.
+	var sv Version
+	if err := sv.parseStrict(v); err != nil {
+		return nil, err
+	}
+	return &sv, nil
+}
+
+// parseStrict sets v from a string that must be a valid semantic version. On
+// error v is not modified.
+func (v *Version) parseStrict(s string) error {
 	// Parsing here does not use RegEx in order to increase performance and reduce
 	// allocations.
 
-	if len(v) == 0 {
-		return nil, ErrEmptyString
+	if len(s) == 0 {
+		return ErrEmptyString
 	}
 
-	if len(v) > MaxVersionLen {
-		return nil, ErrVersionTooLong
+	if len(s) > MaxVersionLen {
+		return ErrVersionTooLong
 	}
 
 	// Split the parts into [0]major, [1]minor, and [2]patch,prerelease,build
-	parts := strings.SplitN(v, ".", 3)
-	if len(parts) != 3 {
-		return nil, ErrInvalidSemVer
+	var parts [3]string
+	var ok bool
+	if parts[0], parts[2], ok = strings.Cut(s, "."); !ok {
+		return ErrInvalidSemVer
 	}
-
-	sv := &Version{
-		original: v,
+	if parts[1], parts[2], ok = strings.Cut(parts[2], "."); !ok {
+		return ErrInvalidSemVer
 	}
 
 	// Extract build metadata
-	if strings.Contains(parts[2], "+") {
-		extra := strings.SplitN(parts[2], "+", 2)
-		sv.metadata = extra[1]
-		parts[2] = extra[0]
-		if err := validateMetadata(sv.metadata); err != nil {
-			return nil, err
+	var pre, metadata string
+	if parts[2], metadata, ok = strings.Cut(parts[2], "+"); ok {
+		if err := validateMetadata(metadata); err != nil {
+			return err
 		}
 	}
 
 	// Extract build prerelease
-	if strings.Contains(parts[2], "-") {
-		extra := strings.SplitN(parts[2], "-", 2)
-		sv.pre = extra[1]
-		parts[2] = extra[0]
-		if err := validatePrerelease(sv.pre); err != nil {
-			return nil, err
+	if parts[2], pre, ok = strings.Cut(parts[2], "-"); ok {
+		if err := validatePrerelease(pre); err != nil {
+			return err
 		}
 	}
 
 	// Validate the number segments are valid. This includes only having positive
 	// numbers and no leading 0's.
 	for _, p := range parts {
-		if !containsOnly(p, num) {
-			return nil, ErrInvalidCharacters
+		if !containsOnlyNum(p) {
+			return ErrInvalidCharacters
 		}
 
-		if len(p) > 1 && p[0] == '0' {
-			return nil, ErrSegmentStartsZero
+		if hasLeadingZero(p) {
+			return ErrSegmentStartsZero
 		}
 	}
 
 	// Extract major, minor, and patch
-	var err error
-	sv.major, err = strconv.ParseUint(parts[0], 10, 64)
-	if err != nil {
-		return nil, err
+	var nums [3]uint64
+	for i, p := range parts {
+		var err error
+		if nums[i], err = strconv.ParseUint(p, 10, 64); err != nil {
+			return err
+		}
 	}
 
-	sv.minor, err = strconv.ParseUint(parts[1], 10, 64)
-	if err != nil {
-		return nil, err
+	*v = Version{
+		major:    nums[0],
+		minor:    nums[1],
+		patch:    nums[2],
+		pre:      pre,
+		metadata: metadata,
+		original: s,
 	}
-
-	sv.patch, err = strconv.ParseUint(parts[2], 10, 64)
-	if err != nil {
-		return nil, err
-	}
-
-	return sv, nil
+	return nil
 }
 
 // NewVersion parses a given version and returns an instance of Version or
@@ -180,133 +157,124 @@ func StrictNewVersion(v string) (*Version, error) {
 // attempts to convert it to SemVer. If you want  to validate it was a strict
 // semantic version at parse time see StrictNewVersion().
 func NewVersion(v string) (*Version, error) {
-	if len(v) > MaxVersionLen {
-		return nil, ErrVersionTooLong
+	// The parsing is in a separate method to keep this function small enough to
+	// be inlined. When it is, a caller whose Version does not escape (e.g., one
+	// that parses two versions only to compare them while sorting) does not need
+	// a heap allocation for it.
+	var sv Version
+	if err := sv.parse(v); err != nil {
+		return nil, err
 	}
-	if CoerceNewVersion {
-		return coerceNewVersion(v)
-	}
-	m := versionRegex.FindStringSubmatch(v)
-	if m == nil {
-
-		// Disabling detailed errors is first so that it is in the fast path.
-		if !DetailedNewVersionErrors {
-			return nil, ErrInvalidSemVer
-		}
-
-		// Check for specific errors with the semver string and return a more detailed
-		// error.
-		m = looseVersionRegex.FindStringSubmatch(v)
-		if m == nil {
-			return nil, ErrInvalidSemVer
-		}
-		err := validateVersion(m)
-		if err != nil {
-			return nil, err
-		}
-		return nil, ErrInvalidSemVer
-	}
-
-	sv := &Version{
-		metadata: m[5],
-		pre:      m[4],
-		original: v,
-	}
-
-	var err error
-	sv.major, err = strconv.ParseUint(m[1], 10, 64)
-	if err != nil {
-		return nil, fmt.Errorf("error parsing version segment: %w", err)
-	}
-
-	if m[2] != "" {
-		sv.minor, err = strconv.ParseUint(m[2], 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("error parsing version segment: %w", err)
-		}
-	} else {
-		sv.minor = 0
-	}
-
-	if m[3] != "" {
-		sv.patch, err = strconv.ParseUint(m[3], 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("error parsing version segment: %w", err)
-		}
-	} else {
-		sv.patch = 0
-	}
-
-	// Perform some basic due diligence on the extra parts to ensure they are
-	// valid.
-
-	if sv.pre != "" {
-		if err = validatePrerelease(sv.pre); err != nil {
-			return nil, err
-		}
-	}
-
-	if sv.metadata != "" {
-		if err = validateMetadata(sv.metadata); err != nil {
-			return nil, err
-		}
-	}
-
-	return sv, nil
+	return &sv, nil
 }
 
-func coerceNewVersion(v string) (*Version, error) {
-	m := looseVersionRegex.FindStringSubmatch(v)
-	if m == nil {
-		return nil, ErrInvalidSemVer
+// parse sets v from a SemVer-ish version. On error v is not modified.
+func (v *Version) parse(s string) error {
+	if len(s) > MaxVersionLen {
+		return ErrVersionTooLong
 	}
 
-	sv := &Version{
-		metadata: m[8],
-		pre:      m[5],
-		original: v,
+	parts, ok := splitVersion(s)
+	if !ok {
+		return ErrInvalidSemVer
+	}
+	segs := parts.segs[:parts.n]
+
+	// The characters in the prerelease were checked when splitting the version.
+	// This catches numeric identifiers with a leading 0. Metadata has no rules
+	// beyond the characters.
+	var preErr error
+	if parts.pre != "" {
+		preErr = validatePrerelease(parts.pre)
 	}
 
-	var err error
-	sv.major, err = strconv.ParseUint(m[1], 10, 64)
-	if err != nil {
-		return nil, fmt.Errorf("error parsing version segment: %w", err)
-	}
-
-	if m[2] != "" {
-		sv.minor, err = strconv.ParseUint(strings.TrimPrefix(m[2], "."), 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("error parsing version segment: %w", err)
+	// Without detailed errors, a leading 0 in a segment or in a numeric
+	// prerelease identifier returns ErrInvalidSemVer, whatever else is wrong
+	// with the version. A segment too large for a uint64 still returns the
+	// error from parsing it.
+	if !CoerceNewVersion && !DetailedNewVersionErrors {
+		if preErr != nil {
+			return ErrInvalidSemVer
 		}
-	} else {
-		sv.minor = 0
-	}
-
-	if m[3] != "" {
-		sv.patch, err = strconv.ParseUint(strings.TrimPrefix(m[3], "."), 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("error parsing version segment: %w", err)
-		}
-	} else {
-		sv.patch = 0
-	}
-
-	// Perform some basic due diligence on the extra parts to ensure they are
-	// valid.
-
-	if sv.pre != "" {
-		if err = validatePrerelease(sv.pre); err != nil {
-			return nil, err
+		for _, seg := range segs {
+			if hasLeadingZero(seg) {
+				return ErrInvalidSemVer
+			}
 		}
 	}
 
-	if sv.metadata != "" {
-		if err = validateMetadata(sv.metadata); err != nil {
-			return nil, err
+	// Missing minor and patch segments are left as 0.
+	var nums [3]uint64
+	for i, seg := range segs {
+		if !CoerceNewVersion && hasLeadingZero(seg) {
+			return ErrSegmentStartsZero
+		}
+
+		var err error
+		if nums[i], err = strconv.ParseUint(seg, 10, 64); err != nil {
+			return fmt.Errorf("error parsing version segment: %w", err)
 		}
 	}
 
-	return sv, nil
+	// A segment error is returned before a prerelease error.
+	if preErr != nil {
+		return preErr
+	}
+
+	*v = Version{
+		major:    nums[0],
+		minor:    nums[1],
+		patch:    nums[2],
+		pre:      parts.pre,
+		metadata: parts.metadata,
+		original: s,
+	}
+	return nil
+}
+
+// versionParts holds the pieces of a version string before they are parsed.
+type versionParts struct {
+	segs [3]string // major, minor, and patch
+	n    int       // The number of segs that are present
+
+	pre, metadata string
+}
+
+// splitVersion splits a SemVer-ish version into its parts. A version is an
+// optional v, one to three numeric segments, and an optional prerelease and
+// metadata. It is false when v does not have that shape. Rules beyond the shape,
+// such as those for leading 0's, are left to the caller.
+//
+// RegEx is not used here in order to increase performance and reduce
+// allocations.
+func splitVersion(v string) (versionParts, bool) {
+	var p versionParts
+	var found bool
+	v = strings.TrimPrefix(v, "v")
+
+	// Metadata is removed first because it can contain a -.
+	if v, p.metadata, found = strings.Cut(v, "+"); found && !validIdentifiers(p.metadata) {
+		return p, false
+	}
+
+	if v, p.pre, found = strings.Cut(v, "-"); found && !validIdentifiers(p.pre) {
+		return p, false
+	}
+
+	for more := true; more; p.n++ {
+		if p.n == len(p.segs) {
+			return p, false
+		}
+
+		var seg string
+		seg, v, more = strings.Cut(v, ".")
+		if seg == "" || !containsOnlyNum(seg) {
+			return p, false
+		}
+		p.segs[p.n] = seg
+	}
+
+	return p, true
 }
 
 // New creates a new instance of Version with each of the parts passed in as
@@ -344,17 +312,24 @@ func MustParse(v string) *Version {
 // don't contain a leading v per the spec. Instead it's optional on
 // implementation.
 func (v Version) String() string {
-	var buf bytes.Buffer
-
-	fmt.Fprintf(&buf, "%d.%d.%d", v.major, v.minor, v.patch)
+	// The buffer is large enough for three of the largest segments. It is only
+	// moved to the heap when there is a long prerelease or metadata.
+	var b [64]byte
+	buf := strconv.AppendUint(b[:0], v.major, 10)
+	buf = append(buf, '.')
+	buf = strconv.AppendUint(buf, v.minor, 10)
+	buf = append(buf, '.')
+	buf = strconv.AppendUint(buf, v.patch, 10)
 	if v.pre != "" {
-		fmt.Fprintf(&buf, "-%s", v.pre)
+		buf = append(buf, '-')
+		buf = append(buf, v.pre...)
 	}
 	if v.metadata != "" {
-		fmt.Fprintf(&buf, "+%s", v.metadata)
+		buf = append(buf, '+')
+		buf = append(buf, v.metadata...)
 	}
 
-	return buf.String()
+	return string(buf)
 }
 
 // Original returns the original value passed in to be parsed.
@@ -690,37 +665,15 @@ func compareSegment(v, o uint64) int {
 }
 
 func comparePrerelease(v, o string) int {
-	// split the prelease versions by their part. The separator, per the spec,
-	// is a .
-	sparts := strings.Split(v, ".")
-	oparts := strings.Split(o, ".")
+	// Iterate over each part of the prereleases to compare the differences. The
+	// separator, per the spec, is a . When one has fewer parts than the other the
+	// missing parts are compared as empty strings.
+	for v != "" || o != "" {
+		var vpart, opart string
+		vpart, v, _ = strings.Cut(v, ".")
+		opart, o, _ = strings.Cut(o, ".")
 
-	// Find the longer length of the parts to know how many loop iterations to
-	// go through.
-	slen := len(sparts)
-	olen := len(oparts)
-
-	l := slen
-	if olen > slen {
-		l = olen
-	}
-
-	// Iterate over each part of the prereleases to compare the differences.
-	for i := 0; i < l; i++ {
-		// Since the lentgh of the parts can be different we need to create
-		// a placeholder. This is to avoid out of bounds issues.
-		stemp := ""
-		if i < slen {
-			stemp = sparts[i]
-		}
-
-		otemp := ""
-		if i < olen {
-			otemp = oparts[i]
-		}
-
-		d := comparePrePart(stemp, otemp)
-		if d != 0 {
+		if d := comparePrePart(vpart, opart); d != 0 {
 			return d
 		}
 	}
@@ -760,19 +713,19 @@ func comparePrePart(s, o string) int {
 	// have precedence over alphanum. Parsing as Uints because negative numbers
 	// are ignored.
 
-	oi, n1 := strconv.ParseUint(o, 10, 64)
-	si, n2 := strconv.ParseUint(s, 10, 64)
+	oi, onum := parsePreNum(o)
+	si, snum := parsePreNum(s)
 
 	// The case where both are strings compare the strings
-	if n1 != nil && n2 != nil {
+	if !onum && !snum {
 		if s > o {
 			return 1
 		}
 		return -1
-	} else if n1 != nil {
+	} else if !onum {
 		// o is a string and s is a number
 		return -1
-	} else if n2 != nil {
+	} else if !snum {
 		// s is a string and o is a number
 		return 1
 	}
@@ -783,11 +736,58 @@ func comparePrePart(s, o string) int {
 	return -1
 }
 
-// Like strings.ContainsAny but does an only instead of any.
-func containsOnly(s string, comp string) bool {
-	return strings.IndexFunc(s, func(r rune) bool {
-		return !strings.ContainsRune(comp, r)
-	}) == -1
+// parsePreNum parses a part of a prerelease as a number. It is false if the part
+// is not a number or is too large for a uint64. This is used instead of strconv
+// because parts are often not numbers and strconv allocates an error for those.
+func parsePreNum(s string) (uint64, bool) {
+	if s == "" {
+		return 0, false
+	}
+
+	var n uint64
+	for i := 0; i < len(s); i++ {
+		if !isNum(s[i]) {
+			return 0, false
+		}
+		d := uint64(s[i] - '0')
+		if n > (math.MaxUint64-d)/10 {
+			return 0, false
+		}
+		n = n*10 + d
+	}
+	return n, true
+}
+
+func isNum(c byte) bool {
+	return c >= '0' && c <= '9'
+}
+
+// isAllowed reports if c can be used in a prerelease or metadata.
+func isAllowed(c byte) bool {
+	return isNum(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-'
+}
+
+func containsOnlyNum(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !isNum(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func containsOnlyAllowed(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !isAllowed(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// hasLeadingZero reports if a number has a leading 0. The number 0 does not.
+func hasLeadingZero(s string) bool {
+	return len(s) > 1 && s[0] == '0'
 }
 
 // From the spec, "Identifiers MUST comprise only
@@ -795,16 +795,14 @@ func containsOnly(s string, comp string) bool {
 // Numeric identifiers MUST NOT include leading zeroes.". These segments can
 // be dot separated.
 func validatePrerelease(p string) error {
-	eparts := strings.Split(p, ".")
-	for _, p := range eparts {
-		if p == "" {
+	for more := true; more; {
+		var part string
+		part, p, more = strings.Cut(p, ".")
+		if part == "" || !containsOnlyAllowed(part) {
 			return ErrInvalidPrerelease
-		} else if containsOnly(p, num) {
-			if len(p) > 1 && p[0] == '0' {
-				return ErrSegmentStartsZero
-			}
-		} else if !containsOnly(p, allowed) {
-			return ErrInvalidPrerelease
+		}
+		if hasLeadingZero(part) && containsOnlyNum(part) {
+			return ErrSegmentStartsZero
 		}
 	}
 
@@ -816,64 +814,23 @@ func validatePrerelease(p string) error {
 // following the patch or pre-release version. Identifiers MUST comprise only
 // ASCII alphanumerics and hyphen [0-9A-Za-z-]. Identifiers MUST NOT be empty."
 func validateMetadata(m string) error {
-	eparts := strings.Split(m, ".")
-	for _, p := range eparts {
-		if p == "" {
-			return ErrInvalidMetadata
-		} else if !containsOnly(p, allowed) {
-			return ErrInvalidMetadata
-		}
+	if !validIdentifiers(m) {
+		return ErrInvalidMetadata
 	}
 	return nil
 }
 
-// validateVersion checks for common validation issues but may not catch all errors
-func validateVersion(m []string) error {
-	var err error
-	var v string
-	if m[1] != "" {
-		if len(m[1]) > 1 && m[1][0] == '0' {
-			return ErrSegmentStartsZero
-		}
-		_, err = strconv.ParseUint(m[1], 10, 64)
-		if err != nil {
-			return fmt.Errorf("error parsing version segment: %w", err)
-		}
-	}
-
-	if m[2] != "" {
-		v = strings.TrimPrefix(m[2], ".")
-		if len(v) > 1 && v[0] == '0' {
-			return ErrSegmentStartsZero
-		}
-		_, err = strconv.ParseUint(v, 10, 64)
-		if err != nil {
-			return fmt.Errorf("error parsing version segment: %w", err)
+// validIdentifiers reports whether s is one or more dot separated identifiers,
+// each made up of only ASCII alphanumerics and hyphens. Prereleases and metadata
+// are made of these identifiers. Prereleases also have a rule for leading 0's
+// that is not checked here.
+func validIdentifiers(s string) bool {
+	for more := true; more; {
+		var id string
+		id, s, more = strings.Cut(s, ".")
+		if id == "" || !containsOnlyAllowed(id) {
+			return false
 		}
 	}
-
-	if m[3] != "" {
-		v = strings.TrimPrefix(m[3], ".")
-		if len(v) > 1 && v[0] == '0' {
-			return ErrSegmentStartsZero
-		}
-		_, err = strconv.ParseUint(v, 10, 64)
-		if err != nil {
-			return fmt.Errorf("error parsing version segment: %w", err)
-		}
-	}
-
-	if m[5] != "" {
-		if err = validatePrerelease(m[5]); err != nil {
-			return err
-		}
-	}
-
-	if m[8] != "" {
-		if err = validateMetadata(m[8]); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return true
 }
