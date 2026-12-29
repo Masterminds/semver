@@ -9,12 +9,10 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    # actions: write lets the scheduled run delete the old fuzz cache.
+    # The job only reads the repository. Each run saves its cache under a new key,
+    # so no old cache has to be deleted and no write access to Actions is needed.
     permissions:
       contents: read
-      actions: write
-    env:
-      CACHE_KEY: fuzzing
     steps:
     - name: Install Go
       uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
@@ -32,24 +30,25 @@ jobs:
       run: echo "go-build=$(go env GOCACHE)" >> $GITHUB_OUTPUT
     - name: Checkout code
       uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      with:
+        persist-credentials: false
     - name: Restore Cache
       id: cache-restore
       uses: actions/cache/restore@2c8a9bd7457de244a408f35966fab2fb45fda9c8 # v6.0.0
       with:
         path: ${{ steps.go-cache-paths.outputs.go-build }}
-        key: ${{ env.CACHE_KEY }}
+        # This key never exists yet. The newest cache starting with fuzzing- is
+        # restored instead: this branch's own if it has one, else the default
+        # branch's from the daily run.
+        key: fuzzing-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: fuzzing-
     - name: Fuzz
       run: make fuzz
-    # Cannot overwrite the existing cache (id's are immutable) so we delete it.
-    - name: Delete Previous Cache
-      if: ${{ github.event_name == 'schedule' && steps.cache-restore.outputs.cache-hit == 'true' }}
-      continue-on-error: true
-      run: gh cache delete "$CACHE_KEY" --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF"
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     # Saving the cache so that Fuzz testing can be additive to previous fuzz testing.
     - name: Save Cache
       uses: actions/cache/save@2c8a9bd7457de244a408f35966fab2fb45fda9c8 # v6.0.0
       with:
         path: ${{ steps.go-cache-paths.outputs.go-build }}
-        key: ${{ env.CACHE_KEY }}
+        # Caches are immutable, so each run saves under its own key. GitHub evicts
+        # caches that go unused for 7 days or exceed the repository's storage limit.
+        key: fuzzing-${{ github.run_id }}-${{ github.run_attempt }}
