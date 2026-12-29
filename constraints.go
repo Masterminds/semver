@@ -1,11 +1,12 @@
 package semver
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 )
 
 // Constraints is one or more constraint that a semantic version can be
@@ -55,30 +56,19 @@ func NewConstraint(c string) (*Constraints, error) {
 	or := make([][]*constraint, lenors)
 	hasPre := make([]bool, lenors)
 	for k, v := range ors {
-		// Validate the segment
-		if !validConstraintRegex.MatchString(v) {
-			return nil, fmt.Errorf("improper constraint: %q", v)
+		result, err := parseConstraintGroup(v)
+		if err != nil {
+			return nil, err
 		}
 
-		cs := findConstraintRegex.FindAllString(v, -1)
-		if cs == nil {
-			cs = append(cs, v)
-		}
-		result := make([]*constraint, len(cs))
-		for i, s := range cs {
-			pc, err := parseConstraint(s)
-			if err != nil {
-				return nil, err
-			}
-
+		for _, c := range result {
 			// If one of the constraints has a prerelease record this.
 			// This information is used when checking all in an "and"
 			// group to ensure they all check for prereleases.
-			if pc.con.pre != "" {
+			if c.con.pre != "" {
 				hasPre[k] = true
+				break
 			}
-
-			result[i] = pc
 		}
 		or[k] = result
 	}
@@ -98,7 +88,7 @@ func (cs Constraints) Check(v *Version) bool {
 	for i, o := range cs.constraints {
 		joy := true
 		for _, c := range o {
-			if check, _ := c.check(v, (cs.IncludePrerelease || cs.containsPre[i])); !check {
+			if ok, _ := c.meets(v, (cs.IncludePrerelease || cs.containsPre[i])); !ok {
 				joy = false
 				break
 			}
@@ -128,8 +118,7 @@ func (cs Constraints) Validate(v *Version) (bool, []error) {
 			// a prerelease and the check is not searching for prereleases.
 			if !cs.IncludePrerelease && !cs.containsPre[i] && v.pre != "" {
 				if !prerelesase {
-					em := fmt.Errorf("%q is a prerelease version and the constraint is only looking for release versions", v)
-					e = append(e, em)
+					e = append(e, prereleaseError(v))
 					prerelesase = true
 				}
 				joy = false
@@ -152,24 +141,23 @@ func (cs Constraints) Validate(v *Version) (bool, []error) {
 }
 
 func (cs Constraints) String() string {
-	buf := make([]string, len(cs.constraints))
-	var tmp bytes.Buffer
+	var buf strings.Builder
 
 	for k, v := range cs.constraints {
-		tmp.Reset()
-		vlen := len(v)
-		for kk, c := range v {
-			tmp.WriteString(c.string())
-
-			// Space separate the AND conditions
-			if vlen > 1 && kk < vlen-1 {
-				tmp.WriteString(" ")
-			}
+		if k > 0 {
+			buf.WriteString(" || ")
 		}
-		buf[k] = tmp.String()
+		for kk, c := range v {
+			// Space separate the AND conditions
+			if kk > 0 {
+				buf.WriteString(" ")
+			}
+			buf.WriteString(c.origfunc)
+			buf.WriteString(c.orig)
+		}
 	}
 
-	return strings.Join(buf, " || ")
+	return buf.String()
 }
 
 // UnmarshalText implements the encoding.TextUnmarshaler interface.
@@ -189,62 +177,16 @@ func (cs Constraints) MarshalText() ([]byte, error) {
 	return []byte(cs.String()), nil
 }
 
-var constraintOps map[string]cfunc
-var constraintRegex *regexp.Regexp
-var constraintRangeRegex *regexp.Regexp
-
-// Used to find individual constraints within a multi-constraint string
-var findConstraintRegex *regexp.Regexp
-
-// Used to validate an segment of ANDs is valid
-var validConstraintRegex *regexp.Regexp
-
 const cvRegex string = `v?([0-9|x|X|\*]+)(\.[0-9|x|X|\*]+)?(\.[0-9|x|X|\*]+)?` +
 	`(-([0-9A-Za-z\-]+(\.[0-9A-Za-z\-]+)*))?` +
 	`(\+([0-9A-Za-z\-]+(\.[0-9A-Za-z\-]+)*))?`
 
-func init() {
-	constraintOps = map[string]cfunc{
-		"":   constraintTildeOrEqual,
-		"=":  constraintTildeOrEqual,
-		"!=": constraintNotEqual,
-		">":  constraintGreaterThan,
-		"<":  constraintLessThan,
-		">=": constraintGreaterThanEqual,
-		"=>": constraintGreaterThanEqual,
-		"<=": constraintLessThanEqual,
-		"=<": constraintLessThanEqual,
-		"~":  constraintTilde,
-		"~>": constraintTilde,
-		"^":  constraintCaret,
-	}
-
-	ops := `=||!=|>|<|>=|=>|<=|=<|~|~>|\^`
-
-	constraintRegex = regexp.MustCompile(fmt.Sprintf(
-		`^\s*(%s)\s*(%s)\s*$`,
-		ops,
-		cvRegex))
-
-	constraintRangeRegex = regexp.MustCompile(fmt.Sprintf(
-		`\s*(%s)\s+-\s+(%s)\s*`,
-		cvRegex, cvRegex))
-
-	findConstraintRegex = regexp.MustCompile(fmt.Sprintf(
-		`(%s)\s*(%s)`,
-		ops,
-		cvRegex))
-
-	// The first time a constraint shows up will look slightly different from
-	// future times it shows up due to a leading space or comma in a given
-	// string.
-	validConstraintRegex = regexp.MustCompile(fmt.Sprintf(
-		`^(\s*(%s)\s*(%s)\s*)((?:\s+|,\s*)(%s)\s*(%s)\s*)*$`,
-		ops,
-		cvRegex,
-		ops,
-		cvRegex))
-}
+// The regex for a hyphen range (e.g., 1.2 - 3) is compiled the first time a
+// range is used so that programs that never use one do not pay for it on startup.
+var (
+	constraintRangeOnce  sync.Once
+	constraintRangeRegex *regexp.Regexp
+)
 
 // An individual constraint
 type constraint struct {
@@ -264,129 +206,334 @@ type constraint struct {
 	patchDirty bool
 }
 
-// Check if a version meets the constraint
+// Check if a version meets the constraint. If not, the error is the reason. When
+// the reason is not needed use meets, as creating the error is far slower than the
+// check.
 func (c *constraint) check(v *Version, includePre bool) (bool, error) {
-	return constraintOps[c.origfunc](v, c, includePre)
+	ok, reason := c.meets(v, includePre)
+	if ok {
+		return true, nil
+	}
+	if reason == failPrerelease {
+		return false, prereleaseError(v)
+	}
+	return false, fmt.Errorf(failFormats[reason], v, c.orig)
 }
 
-// String prints an individual constraint into a string
-func (c *constraint) string() string {
-	return c.origfunc + c.orig
+// meets reports if a version meets the constraint and, if it does not, why.
+//
+// The functions are called directly, rather than looked up in a map, so that the
+// compiler can tell they do not hold on to v. That lets a caller parse a version
+// and check it without the version being allocated on the heap.
+func (c *constraint) meets(v *Version, includePre bool) (bool, failReason) {
+	switch c.origfunc {
+	case "!=":
+		return constraintNotEqual(v, c, includePre)
+	case ">":
+		return constraintGreaterThan(v, c, includePre)
+	case "<":
+		return constraintLessThan(v, c, includePre)
+	case ">=", "=>":
+		return constraintGreaterThanEqual(v, c, includePre)
+	case "<=", "=<":
+		return constraintLessThanEqual(v, c, includePre)
+	case "~", "~>":
+		return constraintTilde(v, c, includePre)
+	case "^":
+		return constraintCaret(v, c, includePre)
+	default: // An empty string or =
+		return constraintTildeOrEqual(v, c, includePre)
+	}
 }
 
-type cfunc func(v *Version, c *constraint, includePre bool) (bool, error)
+func prereleaseError(v *Version) error {
+	return fmt.Errorf("%q is a prerelease version and the constraint is only looking for release versions", v)
+}
 
-func parseConstraint(c string) (*constraint, error) {
-	if len(c) > 0 {
-		m := constraintRegex.FindStringSubmatch(c)
-		if m == nil {
-			return nil, fmt.Errorf("improper constraint: %q", c)
+// failReason is why a version does not meet a constraint.
+type failReason uint8
+
+const (
+	failNone failReason = iota
+	failPrerelease
+	failEqual
+	failNotEqual
+	failLess
+	failLessOrEqual
+	failGreater
+	failGreaterOrEqual
+	failMajor
+	failMajorMinor
+	failMinor
+	failCaretMinor // ^0.y.z needs the same minor version
+	failCaretPatch // ^0.0.z needs the same patch version
+)
+
+// failFormats has the message for each failReason. They are formatted with the
+// version and the constraint. For failPrerelease see prereleaseError.
+var failFormats = [...]string{
+	failEqual:          "%q is equal to %q",
+	failNotEqual:       "%q is not equal to %q",
+	failLess:           "%q is less than %q",
+	failLessOrEqual:    "%q is less than or equal to %q",
+	failGreater:        "%q is greater than %q",
+	failGreaterOrEqual: "%q is greater than or equal to %q",
+	failMajor:          "%q does not have same major version as %q",
+	failMajorMinor:     "%q does not have same major and minor version as %q",
+	failMinor:          "%q does not have same minor version as %q",
+	failCaretMinor:     "%q does not have same minor version as %q. Expected minor versions to match when constraint major version is 0",
+	failCaretPatch:     "%q does not equal %q. Expect version and constraint to equal when major and minor versions are 0",
+}
+
+var errConstraintParser = errors.New("constraint parser error")
+
+// parseConstraintGroup parses the constraints that are ANDed together, such as
+// ">= 2.1, < 3". They are separated by whitespace, a comma, or both.
+func parseConstraintGroup(g string) ([]*constraint, error) {
+	// Most groups have one or two constraints.
+	cs := make([]*constraint, 0, 2)
+
+	// Something that does not look like a constraint anywhere in the group is
+	// reported ahead of a constraint with an invalid version. The latter is held
+	// here until the whole group has been read.
+	var verErr error
+
+	rest := trimSpaceLeft(g)
+	for {
+		var op string
+		op, rest = cutConstraintOp(rest)
+
+		cv, after, ok := cutConstraintVersion(trimSpaceLeft(rest))
+		if !ok {
+			return nil, fmt.Errorf("improper constraint: %q", g)
 		}
 
-		cs := &constraint{
-			orig:     m[2],
-			origfunc: m[1],
+		if verErr == nil {
+			var c *constraint
+			c, verErr = newConstraint(op, cv)
+			cs = append(cs, c)
 		}
 
-		ver := m[2]
-		minorDirty := false
-		patchDirty := false
-		dirty := false
-		if isX(m[3]) || m[3] == "" {
-			ver = fmt.Sprintf("0.0.0%s", m[6])
-			dirty = true
-		} else if isX(strings.TrimPrefix(m[4], ".")) || m[4] == "" {
-			minorDirty = true
-			dirty = true
-			ver = fmt.Sprintf("%s.0.0%s", m[3], m[6])
-		} else if isX(strings.TrimPrefix(m[5], ".")) || m[5] == "" {
-			dirty = true
-			patchDirty = true
-			ver = fmt.Sprintf("%s%s.0%s", m[3], m[4], m[6])
+		rest = trimSpaceLeft(after)
+		if rest == "" {
+			if verErr != nil {
+				return nil, verErr
+			}
+			return cs, nil
 		}
 
-		con, err := NewVersion(ver)
-		if err != nil {
-
-			// The constraintRegex should catch any regex parsing errors. So,
-			// we should never get here.
-			return nil, errors.New("constraint parser error")
+		if rest[0] == ',' {
+			rest = trimSpaceLeft(rest[1:])
+		} else if len(rest) == len(after) {
+			// There was nothing to separate the constraint from what follows.
+			return nil, fmt.Errorf("improper constraint: %q", g)
 		}
+	}
+}
 
-		cs.con = con
-		cs.minorDirty = minorDirty
-		cs.patchDirty = patchDirty
-		cs.dirty = dirty
+// constraintVersion holds the pieces of the version in a constraint.
+type constraintVersion struct {
+	orig string
+	versionParts
+}
 
-		return cs, nil
+// cutConstraintOp cuts the operator from the start of s. It is an empty string
+// when there is not one.
+func cutConstraintOp(s string) (op, rest string) {
+	// The operators are at most 2 characters. Try the longest first.
+	for n := 2; n > 0; n-- {
+		if len(s) >= n {
+			switch s[:n] {
+			case "!=", ">=", "=>", "<=", "=<", "~>", "=", ">", "<", "~", "^":
+				return s[:n], s[n:]
+			}
+		}
+	}
+	return "", s
+}
+
+// cutConstraintVersion cuts the version from the start of s. It takes the
+// longest version it can and leaves anything else, such as a trailing dot, in
+// rest. It is false if s does not start with a version.
+func cutConstraintVersion(s string) (cv constraintVersion, rest string, ok bool) {
+	i := 0
+	if strings.HasPrefix(s, "v") {
+		i++
 	}
 
-	// The rest is the special case where an empty string was passed in which
-	// is equivalent to * or >=0.0.0
-	con, err := StrictNewVersion("0.0.0")
-	if err != nil {
+	for {
+		start := i
+		for i < len(s) && isConstraintSeg(s[i]) {
+			i++
+		}
+		if i == start {
+			return cv, s, false
+		}
+		cv.segs[cv.n] = s[start:i]
+		cv.n++
 
-		// The constraintRegex should catch any regex parsing errors. So,
-		// we should never get here.
-		return nil, errors.New("constraint parser error")
+		// A dot is only part of the version if a segment follows it.
+		if cv.n == len(cv.segs) || i+1 >= len(s) || s[i] != '.' || !isConstraintSeg(s[i+1]) {
+			break
+		}
+		i++
 	}
 
-	cs := &constraint{
-		con:        con,
-		orig:       c,
-		origfunc:   "",
-		minorDirty: false,
-		patchDirty: false,
-		dirty:      true,
+	if i < len(s) && s[i] == '-' {
+		if n := identifiersLen(s[i+1:]); n > 0 {
+			cv.pre = s[i+1 : i+1+n]
+			i += 1 + n
+		}
 	}
-	return cs, nil
+	if i < len(s) && s[i] == '+' {
+		if n := identifiersLen(s[i+1:]); n > 0 {
+			cv.metadata = s[i+1 : i+1+n]
+			i += 1 + n
+		}
+	}
+
+	cv.orig = s[:i]
+	return cv, s[i:], true
+}
+
+// identifiersLen returns the length of the dot separated identifiers, as found
+// in a prerelease or metadata, at the start of s.
+func identifiersLen(s string) int {
+	n := 0
+	for n < len(s) {
+		if !isAllowed(s[n]) && (s[n] != '.' || n == 0 || n+1 == len(s) || !isAllowed(s[n-1]) || !isAllowed(s[n+1])) {
+			break
+		}
+		n++
+	}
+	return n
+}
+
+// isConstraintSeg reports if c can be in a numeric segment of a constraint. A |
+// is included so that a constraint such as 1|2 continues to be a constraint with
+// an invalid version.
+func isConstraintSeg(c byte) bool {
+	return isNum(c) || c == 'x' || c == 'X' || c == '*' || c == '|'
+}
+
+func isSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+}
+
+func trimSpaceLeft(s string) string {
+	for s != "" && isSpace(s[0]) {
+		s = s[1:]
+	}
+	return s
+}
+
+func newConstraint(op string, cv constraintVersion) (*constraint, error) {
+	c := &constraint{
+		orig:     cv.orig,
+		origfunc: op,
+	}
+	con := &Version{
+		pre:      cv.pre,
+		original: cv.orig,
+	}
+
+	// A wildcard, or a missing segment, is a 0 in the version. So is everything
+	// after it.
+	n := cv.n
+	for i, s := range cv.segs[:cv.n] {
+		if isX(s) {
+			n = i
+			break
+		}
+	}
+	c.dirty = n < 3
+	c.minorDirty = n == 1
+	c.patchDirty = n == 2
+
+	// The limit on the length of a version is for the version with the 0's
+	// filled in.
+	verLen := len(cv.orig)
+	if n == 3 {
+		con.metadata = cv.metadata
+	} else {
+		verLen = len("..") + (3 - n)
+		for _, s := range cv.segs[:n] {
+			verLen += len(s)
+		}
+		if cv.pre != "" {
+			verLen += len("-") + len(cv.pre)
+		}
+	}
+	if verLen > MaxVersionLen {
+		return nil, errConstraintParser
+	}
+
+	var nums [3]uint64
+	for i, s := range cv.segs[:n] {
+		if !CoerceNewVersion && hasLeadingZero(s) {
+			return nil, errConstraintParser
+		}
+
+		var err error
+		if nums[i], err = strconv.ParseUint(s, 10, 64); err != nil {
+			return nil, errConstraintParser
+		}
+	}
+	con.major, con.minor, con.patch = nums[0], nums[1], nums[2]
+
+	if con.pre != "" && validatePrerelease(con.pre) != nil {
+		return nil, errConstraintParser
+	}
+
+	c.con = con
+	return c, nil
 }
 
 // Constraint functions
-func constraintNotEqual(v *Version, c *constraint, includePre bool) (bool, error) {
+func constraintNotEqual(v *Version, c *constraint, includePre bool) (bool, failReason) {
 	// The existence of prereleases is checked at the group level and passed in.
 	// Exit early if the version has a prerelease but those are to be ignored.
 	if v.Prerelease() != "" && !includePre {
-		return false, fmt.Errorf("%q is a prerelease version and the constraint is only looking for release versions", v)
+		return false, failPrerelease
 	}
 
 	if c.dirty {
 		if c.con.Major() != v.Major() {
-			return true, nil
+			return true, failNone
 		}
 		if c.con.Minor() != v.Minor() && !c.minorDirty {
-			return true, nil
+			return true, failNone
 		} else if c.minorDirty {
-			return false, fmt.Errorf("%q is equal to %q", v, c.orig)
+			return false, failEqual
 		} else if c.con.Patch() != v.Patch() && !c.patchDirty {
-			return true, nil
+			return true, failNone
 		} else if c.patchDirty {
 			// Need to handle prereleases if present
 			if v.Prerelease() != "" || c.con.Prerelease() != "" {
 				eq := comparePrerelease(v.Prerelease(), c.con.Prerelease()) != 0
 				if eq {
-					return true, nil
+					return true, failNone
 				}
-				return false, fmt.Errorf("%q is equal to %q", v, c.orig)
+				return false, failEqual
 			}
-			return false, fmt.Errorf("%q is equal to %q", v, c.orig)
+			return false, failEqual
 		}
 	}
 
 	eq := v.Equal(c.con)
 	if eq {
-		return false, fmt.Errorf("%q is equal to %q", v, c.orig)
+		return false, failEqual
 	}
 
-	return true, nil
+	return true, failNone
 }
 
-func constraintGreaterThan(v *Version, c *constraint, includePre bool) (bool, error) {
+func constraintGreaterThan(v *Version, c *constraint, includePre bool) (bool, failReason) {
 
 	// The existence of prereleases is checked at the group level and passed in.
 	// Exit early if the version has a prerelease but those are to be ignored.
 	if v.Prerelease() != "" && !includePre {
-		return false, fmt.Errorf("%q is a prerelease version and the constraint is only looking for release versions", v)
+		return false, failPrerelease
 	}
 
 	var eq bool
@@ -394,72 +541,72 @@ func constraintGreaterThan(v *Version, c *constraint, includePre bool) (bool, er
 	if !c.dirty {
 		eq = v.Compare(c.con) == 1
 		if eq {
-			return true, nil
+			return true, failNone
 		}
-		return false, fmt.Errorf("%q is less than or equal to %q", v, c.orig)
+		return false, failLessOrEqual
 	}
 
 	if v.Major() > c.con.Major() {
-		return true, nil
+		return true, failNone
 	} else if v.Major() < c.con.Major() {
-		return false, fmt.Errorf("%q is less than or equal to %q", v, c.orig)
+		return false, failLessOrEqual
 	} else if c.minorDirty {
 		// This is a range case such as >11. When the version is something like
 		// 11.1.0 is it not > 11. For that we would need 12 or higher
-		return false, fmt.Errorf("%q is less than or equal to %q", v, c.orig)
+		return false, failLessOrEqual
 	} else if c.patchDirty {
 		// This is for ranges such as >11.1. A version of 11.1.1 is not greater
 		// which one of 11.2.1 is greater
 		eq = v.Minor() > c.con.Minor()
 		if eq {
-			return true, nil
+			return true, failNone
 		}
-		return false, fmt.Errorf("%q is less than or equal to %q", v, c.orig)
+		return false, failLessOrEqual
 	}
 
 	// If we have gotten here we are not comparing pre-preleases and can use the
 	// Compare function to accomplish that.
 	eq = v.Compare(c.con) == 1
 	if eq {
-		return true, nil
+		return true, failNone
 	}
-	return false, fmt.Errorf("%q is less than or equal to %q", v, c.orig)
+	return false, failLessOrEqual
 }
 
-func constraintLessThan(v *Version, c *constraint, includePre bool) (bool, error) {
+func constraintLessThan(v *Version, c *constraint, includePre bool) (bool, failReason) {
 	// The existence of prereleases is checked at the group level and passed in.
 	// Exit early if the version has a prerelease but those are to be ignored.
 	if v.Prerelease() != "" && !includePre {
-		return false, fmt.Errorf("%q is a prerelease version and the constraint is only looking for release versions", v)
+		return false, failPrerelease
 	}
 
 	eq := v.Compare(c.con) < 0
 	if eq {
-		return true, nil
+		return true, failNone
 	}
-	return false, fmt.Errorf("%q is greater than or equal to %q", v, c.orig)
+	return false, failGreaterOrEqual
 }
 
-func constraintGreaterThanEqual(v *Version, c *constraint, includePre bool) (bool, error) {
+func constraintGreaterThanEqual(v *Version, c *constraint, includePre bool) (bool, failReason) {
 
 	// The existence of prereleases is checked at the group level and passed in.
 	// Exit early if the version has a prerelease but those are to be ignored.
 	if v.Prerelease() != "" && !includePre {
-		return false, fmt.Errorf("%q is a prerelease version and the constraint is only looking for release versions", v)
+		return false, failPrerelease
 	}
 
 	eq := v.Compare(c.con) >= 0
 	if eq {
-		return true, nil
+		return true, failNone
 	}
-	return false, fmt.Errorf("%q is less than %q", v, c.orig)
+	return false, failLess
 }
 
-func constraintLessThanEqual(v *Version, c *constraint, includePre bool) (bool, error) {
+func constraintLessThanEqual(v *Version, c *constraint, includePre bool) (bool, failReason) {
 	// The existence of prereleases is checked at the group level and passed in.
 	// Exit early if the version has a prerelease but those are to be ignored.
 	if v.Prerelease() != "" && !includePre {
-		return false, fmt.Errorf("%q is a prerelease version and the constraint is only looking for release versions", v)
+		return false, failPrerelease
 	}
 
 	var eq bool
@@ -467,18 +614,18 @@ func constraintLessThanEqual(v *Version, c *constraint, includePre bool) (bool, 
 	if !c.dirty {
 		eq = v.Compare(c.con) <= 0
 		if eq {
-			return true, nil
+			return true, failNone
 		}
-		return false, fmt.Errorf("%q is greater than %q", v, c.orig)
+		return false, failGreater
 	}
 
 	if v.Major() > c.con.Major() {
-		return false, fmt.Errorf("%q is greater than %q", v, c.orig)
+		return false, failGreater
 	} else if v.Major() == c.con.Major() && v.Minor() > c.con.Minor() && !c.minorDirty {
-		return false, fmt.Errorf("%q is greater than %q", v, c.orig)
+		return false, failGreater
 	}
 
-	return true, nil
+	return true, failNone
 }
 
 // ~*, ~>* --> >= 0.0.0 (any)
@@ -487,42 +634,42 @@ func constraintLessThanEqual(v *Version, c *constraint, includePre bool) (bool, 
 // ~1.2, ~1.2.x, ~>1.2, ~>1.2.x --> >=1.2.0, <1.3.0
 // ~1.2.3, ~>1.2.3 --> >=1.2.3, <1.3.0
 // ~1.2.0, ~>1.2.0 --> >=1.2.0, <1.3.0
-func constraintTilde(v *Version, c *constraint, includePre bool) (bool, error) {
+func constraintTilde(v *Version, c *constraint, includePre bool) (bool, failReason) {
 	// The existence of prereleases is checked at the group level and passed in.
 	// Exit early if the version has a prerelease but those are to be ignored.
 	if v.Prerelease() != "" && !includePre {
-		return false, fmt.Errorf("%q is a prerelease version and the constraint is only looking for release versions", v)
+		return false, failPrerelease
 	}
 
 	if v.LessThan(c.con) {
-		return false, fmt.Errorf("%q is less than %q", v, c.orig)
+		return false, failLess
 	}
 
 	// ~0.0.0 is a special case where all constraints are accepted. It's
 	// equivalent to >= 0.0.0.
 	if c.con.Major() == 0 && c.con.Minor() == 0 && c.con.Patch() == 0 &&
 		!c.minorDirty && !c.patchDirty {
-		return true, nil
+		return true, failNone
 	}
 
 	if v.Major() != c.con.Major() {
-		return false, fmt.Errorf("%q does not have same major version as %q", v, c.orig)
+		return false, failMajor
 	}
 
 	if v.Minor() != c.con.Minor() && !c.minorDirty {
-		return false, fmt.Errorf("%q does not have same major and minor version as %q", v, c.orig)
+		return false, failMajorMinor
 	}
 
-	return true, nil
+	return true, failNone
 }
 
 // When there is a .x (dirty) status it automatically opts in to ~. Otherwise
 // it's a straight =
-func constraintTildeOrEqual(v *Version, c *constraint, includePre bool) (bool, error) {
+func constraintTildeOrEqual(v *Version, c *constraint, includePre bool) (bool, failReason) {
 	// The existence of prereleases is checked at the group level and passed in.
 	// Exit early if the version has a prerelease but those are to be ignored.
 	if v.Prerelease() != "" && !includePre {
-		return false, fmt.Errorf("%q is a prerelease version and the constraint is only looking for release versions", v)
+		return false, failPrerelease
 	}
 
 	if c.dirty {
@@ -531,10 +678,10 @@ func constraintTildeOrEqual(v *Version, c *constraint, includePre bool) (bool, e
 
 	eq := v.Equal(c.con)
 	if eq {
-		return true, nil
+		return true, failNone
 	}
 
-	return false, fmt.Errorf("%q is not equal to %q", v, c.orig)
+	return false, failNotEqual
 }
 
 // ^*      -->  (any)
@@ -546,16 +693,16 @@ func constraintTildeOrEqual(v *Version, c *constraint, includePre bool) (bool, e
 // ^0.0.3  -->  >=0.0.3 <0.0.4
 // ^0.0    -->  >=0.0.0 <0.1.0
 // ^0      -->  >=0.0.0 <1.0.0
-func constraintCaret(v *Version, c *constraint, includePre bool) (bool, error) {
+func constraintCaret(v *Version, c *constraint, includePre bool) (bool, failReason) {
 	// The existence of prereleases is checked at the group level and passed in.
 	// Exit early if the version has a prerelease but those are to be ignored.
 	if v.Prerelease() != "" && !includePre {
-		return false, fmt.Errorf("%q is a prerelease version and the constraint is only looking for release versions", v)
+		return false, failPrerelease
 	}
 
 	// This less than handles prereleases
 	if v.LessThan(c.con) {
-		return false, fmt.Errorf("%q is less than %q", v, c.orig)
+		return false, failLess
 	}
 
 	var eq bool
@@ -568,35 +715,35 @@ func constraintCaret(v *Version, c *constraint, includePre bool) (bool, error) {
 		// that greater but not within the same major range.
 		eq = v.Major() == c.con.Major()
 		if eq {
-			return true, nil
+			return true, failNone
 		}
-		return false, fmt.Errorf("%q does not have same major version as %q", v, c.orig)
+		return false, failMajor
 	}
 
 	// ^ when the major is 0 and minor > 0 is >=0.y.z < 0.y+1
 	if c.con.Major() == 0 && v.Major() > 0 {
-		return false, fmt.Errorf("%q does not have same major version as %q", v, c.orig)
+		return false, failMajor
 	}
 	// If the con Minor is > 0 it is not dirty
 	if c.con.Minor() > 0 || c.patchDirty {
 		eq = v.Minor() == c.con.Minor()
 		if eq {
-			return true, nil
+			return true, failNone
 		}
-		return false, fmt.Errorf("%q does not have same minor version as %q. Expected minor versions to match when constraint major version is 0", v, c.orig)
+		return false, failCaretMinor
 	}
 	// ^ when the minor is 0 and minor > 0 is =0.0.z
 	if c.con.Minor() == 0 && v.Minor() > 0 {
-		return false, fmt.Errorf("%q does not have same minor version as %q", v, c.orig)
+		return false, failMinor
 	}
 
 	// At this point the major is 0 and the minor is 0 and not dirty. The patch
 	// is not dirty so we need to check if they are equal. If they are not equal
 	eq = c.con.Patch() == v.Patch()
 	if eq {
-		return true, nil
+		return true, failNone
 	}
-	return false, fmt.Errorf("%q does not equal %q. Expect version and constraint to equal when major and minor versions are 0", v, c.orig)
+	return false, failCaretPatch
 }
 
 func isX(x string) bool {
@@ -609,6 +756,16 @@ func isX(x string) bool {
 }
 
 func rewriteRange(i string) string {
+	if !hasSpacedHyphen(i) {
+		return i
+	}
+
+	constraintRangeOnce.Do(func() {
+		constraintRangeRegex = regexp.MustCompile(fmt.Sprintf(
+			`\s*(%s)\s+-\s+(%s)\s*`,
+			cvRegex, cvRegex))
+	})
+
 	m := constraintRangeRegex.FindAllStringSubmatch(i, -1)
 	if m == nil {
 		return i
@@ -620,4 +777,15 @@ func rewriteRange(i string) string {
 	}
 
 	return o
+}
+
+// hasSpacedHyphen reports if s has a hyphen with whitespace on both sides, which
+// is required for a range. A hyphen in a prerelease, such as >=1.2-0, does not.
+func hasSpacedHyphen(s string) bool {
+	for i := 1; i < len(s)-1; i++ {
+		if s[i] == '-' && isSpace(s[i-1]) && isSpace(s[i+1]) {
+			return true
+		}
+	}
+	return false
 }
