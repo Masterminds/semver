@@ -518,6 +518,10 @@ func TestCompare(t *testing.T) {
 		// Still numeric, so still below any alphanumeric identifier.
 		{"1.0.0-99999999999999999999", "1.0.0-alpha", -1},
 		{"1.0.0-99999999999999999999", "1.0.0-1", 1},
+		// Overflow before a later non-digit still means alphanumeric.
+		{"1.0.0-18446744073709551616a", "1.0.0-18446744073709551617", 1},
+		{"1.0.0-18446744073709551617", "1.0.0-18446744073709551616a", -1},
+		{"1.0.0-999999999999999999999999", "1.0.0-1a", -1},
 		// In-range identifiers must be unaffected.
 		{"1.0.0-beta.2", "1.0.0-beta.11", -1},
 		{"1.0.0-beta.11", "1.0.0-beta.2", 1},
