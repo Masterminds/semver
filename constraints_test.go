@@ -1186,6 +1186,25 @@ func TestTextUnmarshalConstraints(t *testing.T) {
 	}
 }
 
+func TestConstraintNotEqualMajorWildcard(t *testing.T) {
+	for _, expression := range []string{"!=*", "!=x", "!=X"} {
+		constraint, err := NewConstraint(expression)
+		if err != nil {
+			t.Errorf("Error parsing constraint %q: %s", expression, err)
+			continue
+		}
+		for _, input := range []string{"0.0.0", "0.1.0", "1.2.3", "4.1.0"} {
+			if constraint.Check(MustParse(input)) {
+				t.Errorf("%s matched version %s; negating a major wildcard must exclude every version", expression, input)
+			}
+		}
+		constraint.IncludePrerelease = true
+		if constraint.Check(MustParse("1.2.3-beta")) {
+			t.Errorf("%s matched a prerelease with prereleases included", expression)
+		}
+	}
+}
+
 func FuzzNewConstraint(f *testing.F) {
 	testcases := []string{
 		"v1.2.3",
