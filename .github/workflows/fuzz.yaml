@@ -24,31 +24,46 @@ jobs:
         cache: false
         go-version: "1.27"
     # The cache path may be different on different runners. GitHub may change
-    # this in the future. So, we dynamically fetch it.
+    # this in the future. So, we dynamically fetch it. Go keeps the inputs
+    # fuzzing finds in the fuzz directory of its build cache.
     - name: Get Go Cache Paths
       id: go-cache-paths
-      run: echo "go-build=$(go env GOCACHE)" >> $GITHUB_OUTPUT
+      run: |
+        echo "go-build=$(go env GOCACHE)" >> $GITHUB_OUTPUT
+        echo "fuzz=$(go env GOCACHE)/fuzz" >> $GITHUB_OUTPUT
     - name: Checkout code
       uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       with:
         persist-credentials: false
-    - name: Restore Cache
+    # Only the fuzz corpus is cached. The build artifacts are cheap to rebuild
+    # and would make every saved cache much larger.
+    - name: Restore Fuzz Corpus
       id: cache-restore
       uses: actions/cache/restore@2c8a9bd7457de244a408f35966fab2fb45fda9c8 # v6.0.0
       with:
-        path: ${{ steps.go-cache-paths.outputs.go-build }}
-        # This key never exists yet. The newest cache starting with fuzzing- is
-        # restored instead: this branch's own if it has one, else the default
+        path: ${{ steps.go-cache-paths.outputs.fuzz }}
+        # This key never exists yet. The newest cache starting with fuzz-corpus-
+        # is restored instead: this branch's own if it has one, else the default
         # branch's from the daily run.
-        key: fuzzing-${{ github.run_id }}-${{ github.run_attempt }}
-        restore-keys: fuzzing-
+        key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: fuzz-corpus-
+    # Carries the corpus forward from the old cache of the whole build cache,
+    # saved under the key fuzzing. A cache is only found with the path it was
+    # saved with. This step can be removed once a fuzz-corpus- cache exists on
+    # the default branch.
+    - name: Restore Old Fuzz Cache
+      if: ${{ steps.cache-restore.outputs.cache-matched-key == '' }}
+      uses: actions/cache/restore@2c8a9bd7457de244a408f35966fab2fb45fda9c8 # v6.0.0
+      with:
+        path: ${{ steps.go-cache-paths.outputs.go-build }}
+        key: fuzzing
     - name: Fuzz
       run: make fuzz
     # Saving the cache so that Fuzz testing can be additive to previous fuzz testing.
-    - name: Save Cache
+    - name: Save Fuzz Corpus
       uses: actions/cache/save@2c8a9bd7457de244a408f35966fab2fb45fda9c8 # v6.0.0
       with:
-        path: ${{ steps.go-cache-paths.outputs.go-build }}
+        path: ${{ steps.go-cache-paths.outputs.fuzz }}
         # Caches are immutable, so each run saves under its own key. GitHub evicts
         # caches that go unused for 7 days or exceed the repository's storage limit.
-        key: fuzzing-${{ github.run_id }}-${{ github.run_attempt }}
+        key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
