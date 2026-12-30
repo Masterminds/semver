@@ -700,6 +700,13 @@ func constraintCaret(v *Version, c *constraint, includePre bool) (bool, failReas
 		return false, failPrerelease
 	}
 
+	// ^*, ^x, ^X parse as dirty 0.0.0 with neither minor nor patch dirty.
+	// That form means "any", matching the comment above. Exact ^0.0.0 is not
+	// dirty and still means >=0.0.0 <0.0.1.
+	if c.dirty && !c.minorDirty && !c.patchDirty {
+		return true, nil
+	}
+
 	// This less than handles prereleases
 	if v.LessThan(c.con) {
 		return false, failLess
