@@ -602,7 +602,12 @@ func (v *Version) UnmarshalJSON(b []byte) error {
 
 // MarshalJSON implements JSON.Marshaler interface.
 func (v Version) MarshalJSON() ([]byte, error) {
-	return json.Marshal(v.String())
+	// New accepts arbitrary prerelease and metadata strings. Let encoding/json
+	// handle escaping when either contains more than version identifiers.
+	if (v.pre != "" && !validIdentifiers(v.pre)) || (v.metadata != "" && !validIdentifiers(v.metadata)) {
+		return json.Marshal(v.String())
+	}
+	return []byte(`"` + v.String() + `"`), nil
 }
 
 // UnmarshalText implements the encoding.TextUnmarshaler interface.

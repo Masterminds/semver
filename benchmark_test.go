@@ -336,3 +336,17 @@ func BenchmarkFindVersion(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkVersionMarshalJSON(b *testing.B) {
+	for _, input := range []string{"1.27.3", "2.0.0-rc.1+build.42"} {
+		b.Run(input, func(b *testing.B) {
+			v := MustParse(input)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := v.MarshalJSON(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
