@@ -1186,6 +1186,125 @@ func TestTextUnmarshalConstraints(t *testing.T) {
 	}
 }
 
+func TestMajorWildcardRangeOperators(t *testing.T) {
+	tests := []struct {
+		constraint string
+		version    string
+		includePre bool
+		want       bool
+	}{
+		// <= with major wildcard matches any version (subject to prerelease rules)
+		{"<=*", "0.0.0", false, true},
+		{"<=*", "0.0.5", false, true},
+		{"<=*", "0.1.0", false, true},
+		{"<=*", "1.2.3", false, true},
+		{"<=*", "1.2.3-alpha", false, false},
+		{"<=*", "1.2.3-alpha", true, true},
+		{"<=*", "0.0.0-alpha", true, true},
+		{"<=x", "1.2.3", false, true},
+		{"<=X", "1.2.3", false, true},
+		{"<=*.*", "1.2.3", false, true},
+		{"<=*.*.*", "1.2.3", false, true},
+		{"=<*", "1.2.3", false, true},
+		{"<=*-0", "0.0.0-alpha", false, true},
+		{"<=*-0", "1.2.3-alpha", false, true},
+		{"<=*-0", "1.2.3", false, true},
+
+		// Hyphen ranges with a wildcard upper bound rewrite to ">= lower, <= *"
+		{"1.0.0 - *", "0.9.9", false, false},
+		{"1.0.0 - *", "1.0.0", false, true},
+		{"1.0.0 - *", "1.5.0", false, true},
+		{"1.0.0 - *", "2.0.0", false, true},
+		{"1.0.0 - *", "1.5.0-alpha", false, false},
+		{"1.0.0 - *", "1.5.0-alpha", true, true},
+		{"1.0.0 - x", "2.3.4", false, true},
+		{"1.0.0-0 - *", "0.9.9", false, false},
+		{"1.0.0-0 - *", "1.0.0-alpha", false, true},
+		{"1.0.0-0 - *", "2.0.0-beta", false, true},
+		{"* - *", "0.0.0", false, true},
+		{"* - *", "0.1.0", false, true},
+		{"* - *", "1.2.3", false, true},
+
+		// > with major wildcard matches no version
+		{">*", "0.0.0", false, false},
+		{">*", "0.0.1", false, false},
+		{">*", "0.1.0", false, false},
+		{">*", "1.2.3", false, false},
+		{">*", "1.2.3-alpha", false, false},
+		{">*", "1.2.3-alpha", true, false},
+		{">x", "1.2.3", false, false},
+		{">X", "1.2.3", false, false},
+		{">*.*", "1.2.3", false, false},
+		{">*.*.*", "1.2.3", false, false},
+		{">*-0", "0.0.0", false, false},
+		{">*-0", "0.0.0-alpha", false, false},
+		{">*-0", "1.2.3-alpha", false, false},
+		{">*-0", "1.2.3", false, false},
+
+		// Concrete zero majors and partial zeros retain their exact bounds
+		{"<=0", "0.9.9", false, true},
+		{"<=0", "1.0.0", false, false},
+		{"<=0.x", "0.9.9", false, true},
+		{"<=0.x", "1.0.0", false, false},
+		{"<=0.0", "0.0.9", false, true},
+		{"<=0.0", "0.1.0", false, false},
+		{"<=0.0.x", "0.0.9", false, true},
+		{"<=0.0.x", "0.1.0", false, false},
+		{"<=0.0.0", "0.0.0", false, true},
+		{"<=0.0.0", "0.0.1", false, false},
+		{">0", "0.9.9", false, false},
+		{">0", "1.0.0", false, true},
+		{">0.x", "0.9.9", false, false},
+		{">0.x", "1.0.0", false, true},
+		{">0.0", "0.0.9", false, false},
+		{">0.0", "0.1.0", false, true},
+		{">0.0.x", "0.0.9", false, false},
+		{">0.0.x", "0.1.0", false, true},
+		{">0.0.0", "0.0.0", false, false},
+		{">0.0.0", "0.0.1", false, true},
+	}
+
+	for _, tc := range tests {
+		c, err := NewConstraint(tc.constraint)
+		if err != nil {
+			t.Errorf("NewConstraint(%q) unexpected error: %s", tc.constraint, err)
+			continue
+		}
+		c.IncludePrerelease = tc.includePre
+
+		v, err := NewVersion(tc.version)
+		if err != nil {
+			t.Errorf("NewVersion(%q) unexpected error: %s", tc.version, err)
+			continue
+		}
+
+		if got := c.Check(v); got != tc.want {
+			t.Errorf("Check(%q, %q, includePre=%t) = %t, want %t", tc.constraint, tc.version, tc.includePre, got, tc.want)
+		}
+
+		valid, errs := c.Validate(v)
+		if valid != tc.want {
+			t.Errorf("Validate(%q, %q, includePre=%t) = %t (errs=%v), want %t", tc.constraint, tc.version, tc.includePre, valid, errs, tc.want)
+		}
+		if !valid && len(errs) == 0 {
+			t.Errorf("Validate(%q, %q, includePre=%t) returned false with no errors", tc.constraint, tc.version, tc.includePre)
+		}
+		if valid && len(errs) != 0 {
+			t.Errorf("Validate(%q, %q, includePre=%t) returned true with errors: %v", tc.constraint, tc.version, tc.includePre, errs)
+		}
+	}
+
+	// Verify Validate returns a clear message for >*
+	c, err := NewConstraint(">*")
+	if err != nil {
+		t.Fatalf("NewConstraint(\">*\") unexpected error: %s", err)
+	}
+	valid, errs := c.Validate(MustParse("1.2.3"))
+	if valid || len(errs) != 1 || errs[0].Error() != `"1.2.3" is less than or equal to "*"` {
+		t.Errorf("Validate(\">*\", \"1.2.3\") = (%t, %v), want (false, [%q])", valid, errs, `"1.2.3" is less than or equal to "*"`)
+	}
+}
+
 func FuzzNewConstraint(f *testing.F) {
 	testcases := []string{
 		"v1.2.3",

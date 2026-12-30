@@ -546,6 +546,12 @@ func constraintGreaterThan(v *Version, c *constraint, includePre bool) (bool, fa
 		return false, failLessOrEqual
 	}
 
+	// A major wildcard (e.g., >*, >x, >X) matches all versions, so no version
+	// is strictly greater than it.
+	if !c.minorDirty && !c.patchDirty {
+		return false, failLessOrEqual
+	}
+
 	if v.Major() > c.con.Major() {
 		return true, failNone
 	} else if v.Major() < c.con.Major() {
@@ -554,19 +560,11 @@ func constraintGreaterThan(v *Version, c *constraint, includePre bool) (bool, fa
 		// This is a range case such as >11. When the version is something like
 		// 11.1.0 is it not > 11. For that we would need 12 or higher
 		return false, failLessOrEqual
-	} else if c.patchDirty {
-		// This is for ranges such as >11.1. A version of 11.1.1 is not greater
-		// which one of 11.2.1 is greater
-		eq = v.Minor() > c.con.Minor()
-		if eq {
-			return true, failNone
-		}
-		return false, failLessOrEqual
 	}
 
-	// If we have gotten here we are not comparing pre-preleases and can use the
-	// Compare function to accomplish that.
-	eq = v.Compare(c.con) == 1
+	// This is for ranges such as >11.1 (c.patchDirty). A version of 11.1.1 is
+	// not greater while one of 11.2.1 is greater.
+	eq = v.Minor() > c.con.Minor()
 	if eq {
 		return true, failNone
 	}
@@ -617,6 +615,11 @@ func constraintLessThanEqual(v *Version, c *constraint, includePre bool) (bool, 
 			return true, failNone
 		}
 		return false, failGreater
+	}
+
+	// A major wildcard (e.g., <=*, <=x, <=X) has no upper bound.
+	if !c.minorDirty && !c.patchDirty {
+		return true, failNone
 	}
 
 	if v.Major() > c.con.Major() {
