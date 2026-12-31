@@ -1218,3 +1218,18 @@ func TestNewVersionTooLong(t *testing.T) {
 		t.Errorf("StrictNewVersion: expected ErrVersionTooLong, got: %v", err)
 	}
 }
+
+func TestMarshalJSONMatchesString(t *testing.T) {
+	for _, v := range []*Version{
+		MustParse("v1.2"),
+		MustParse("1.2.3-rc.1+build.42"),
+		New(1, 2, 3, "a\"b", "<test>"),
+		New(1, 2, 3, "", "line\nbreak"),
+	} {
+		want, _ := json.Marshal(v.String())
+		got, err := v.MarshalJSON()
+		if err != nil || string(got) != string(want) {
+			t.Errorf("MarshalJSON() = %s, %v, want %s", got, err, want)
+		}
+	}
+}
