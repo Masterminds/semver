@@ -760,9 +760,12 @@ func rewriteRange(i string) string {
 		return i
 	}
 
+	// Whitespace before a range is not part of the match. It is left in place
+	// so that it still separates the range from a constraint before it, such
+	// as in "<=2.0.0 1.0.0 - 2.0.0".
 	constraintRangeOnce.Do(func() {
 		constraintRangeRegex = regexp.MustCompile(fmt.Sprintf(
-			`\s*(%s)\s+-\s+(%s)\s*`,
+			`(%s)\s+-\s+(%s)\s*`,
 			cvRegex, cvRegex))
 	})
 

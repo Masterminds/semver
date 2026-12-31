@@ -41,8 +41,10 @@ func init() {
 		ops,
 		refCvRegex))
 
+	// Whitespace before a range is not matched so that it still separates the
+	// range from a constraint before it.
 	refConstraintRangeRegex = regexp.MustCompile(fmt.Sprintf(
-		`\s*(%s)\s+-\s+(%s)\s*`,
+		`(%s)\s+-\s+(%s)\s*`,
 		refCvRegex, refCvRegex))
 
 	refFindConstraintRegex = regexp.MustCompile(fmt.Sprintf(
