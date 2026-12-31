@@ -479,6 +479,30 @@ func TestCoerceString(t *testing.T) {
 	}
 }
 
+func TestCompareNumericPrerelease(t *testing.T) {
+	tests := []struct {
+		left, right *Version
+		want        int
+	}{
+		{New(1, 0, 0, "1", ""), New(1, 0, 0, "01", ""), 0},
+		{New(1, 0, 0, "01.2", ""), MustParse("1.0.0-1.3"), -1},
+		{MustParse("1.0.0-100000000000000000000"), MustParse("1.0.0-99999999999999999999"), 1},
+		{MustParse("1.0.0-18446744073709551615"), MustParse("1.0.0-18446744073709551616"), -1},
+		{New(1, 0, 0, "018446744073709551616", ""), MustParse("1.0.0-18446744073709551616"), 0},
+		{MustParse("1.0.0-99999999999999999999"), MustParse("1.0.0-alpha"), -1},
+		{MustParse("1.0.0-99999999999999999999"), MustParse("1.0.0-18446744073709551616a"), -1},
+	}
+
+	for _, tt := range tests {
+		if got := tt.left.Compare(tt.right); got != tt.want {
+			t.Errorf("%s.Compare(%s) = %d, want %d", tt.left, tt.right, got, tt.want)
+		}
+		if got := tt.right.Compare(tt.left); got != -tt.want {
+			t.Errorf("%s.Compare(%s) = %d, want %d", tt.right, tt.left, got, -tt.want)
+		}
+	}
+}
+
 func TestCompare(t *testing.T) {
 	tests := []struct {
 		v1       string

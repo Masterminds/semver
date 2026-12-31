@@ -1,6 +1,7 @@
 package semver
 
 import (
+	"cmp"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
@@ -685,77 +686,32 @@ func comparePrerelease(v, o string) int {
 }
 
 func comparePrePart(s, o string) int {
-	// Fastpath if they are equal
 	if s == o {
 		return 0
 	}
-
-	// When s or o are empty we can use the other in an attempt to determine
-	// the response.
-	if s == "" {
-		if o != "" {
-			return -1
-		}
-		return 1
+	// A missing identifier sorts before any identifier.
+	if s == "" || o == "" {
+		return strings.Compare(s, o)
 	}
 
-	if o == "" {
-		if s != "" {
-			return 1
+	sNumeric := containsOnlyNum(s)
+	oNumeric := containsOnlyNum(o)
+	switch {
+	case sNumeric && oNumeric:
+		// New can supply leading zeros. Ignore them for numeric precedence.
+		s = strings.TrimLeft(s, "0")
+		o = strings.TrimLeft(o, "0")
+		if order := cmp.Compare(len(s), len(o)); order != 0 {
+			return order
 		}
+		return strings.Compare(s, o)
+	case sNumeric:
 		return -1
-	}
-
-	// When comparing strings "99" is greater than "103". To handle
-	// cases like this we need to detect numbers and compare them. According
-	// to the semver spec, numbers are always positive. If there is a - at the
-	// start like -99 this is to be evaluated as an alphanum. numbers always
-	// have precedence over alphanum. Parsing as Uints because negative numbers
-	// are ignored.
-
-	oi, onum := parsePreNum(o)
-	si, snum := parsePreNum(s)
-
-	// The case where both are strings compare the strings
-	if !onum && !snum {
-		if s > o {
-			return 1
-		}
-		return -1
-	} else if !onum {
-		// o is a string and s is a number
-		return -1
-	} else if !snum {
-		// s is a string and o is a number
+	case oNumeric:
 		return 1
+	default:
+		return strings.Compare(s, o)
 	}
-	// Both are numbers
-	if si > oi {
-		return 1
-	}
-	return -1
-}
-
-// parsePreNum parses a part of a prerelease as a number. It is false if the part
-// is not a number or is too large for a uint64. This is used instead of strconv
-// because parts are often not numbers and strconv allocates an error for those.
-func parsePreNum(s string) (uint64, bool) {
-	if s == "" {
-		return 0, false
-	}
-
-	var n uint64
-	for i := 0; i < len(s); i++ {
-		if !isNum(s[i]) {
-			return 0, false
-		}
-		d := uint64(s[i] - '0')
-		if n > (math.MaxUint64-d)/10 {
-			return 0, false
-		}
-		n = n*10 + d
-	}
-	return n, true
 }
 
 func isNum(c byte) bool {
