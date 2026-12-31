@@ -3,6 +3,7 @@ package semver
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"regexp"
 	"strconv"
 	"strings"
@@ -334,34 +335,22 @@ func refComparePrePart(s, o string) int {
 		return -1
 	}
 
-	// When comparing strings "99" is greater than "103". To handle
-	// cases like this we need to detect numbers and compare them. According
-	// to the semver spec, numbers are always positive. If there is a - at the
-	// start like -99 this is to be evaluated as an alphanum. numbers always
-	// have precedence over alphanum. Parsing as Uints because negative numbers
-	// are ignored.
-
-	oi, n1 := strconv.ParseUint(o, 10, 64)
-	si, n2 := strconv.ParseUint(s, 10, 64)
-
-	// The case where both are strings compare the strings
-	if n1 != nil && n2 != nil {
-		if s > o {
-			return 1
-		}
+	// SemVer numeric identifiers have no size limit. Keep the reference
+	// independent of the production comparison by using big integers.
+	sNumeric := refContainsOnly(s, refNum)
+	oNumeric := refContainsOnly(o, refNum)
+	if sNumeric && oNumeric {
+		a, _ := new(big.Int).SetString(s, 10)
+		b, _ := new(big.Int).SetString(o, 10)
+		return a.Cmp(b)
+	}
+	if sNumeric {
 		return -1
-	} else if n1 != nil {
-		// o is a string and s is a number
-		return -1
-	} else if n2 != nil {
-		// s is a string and o is a number
+	}
+	if oNumeric {
 		return 1
 	}
-	// Both are numbers
-	if si > oi {
-		return 1
-	}
-	return -1
+	return strings.Compare(s, o)
 }
 
 func refContainsOnly(s string, comp string) bool {
