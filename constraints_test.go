@@ -1218,3 +1218,21 @@ func FuzzNewConstraint(f *testing.F) {
 		_, _ = NewConstraint(a)
 	})
 }
+
+func TestNewConstraintEmptyIsWildcard(t *testing.T) {
+	for _, s := range []string{"", "  "} {
+		c, err := NewConstraint(s)
+		if err != nil {
+			t.Fatalf("NewConstraint(%q) error: %v", s, err)
+		}
+		if !c.Check(MustParse("4.5.6")) {
+			t.Errorf("NewConstraint(%q) should match a release version", s)
+		}
+		if c.Check(MustParse("1.2.3-alpha.1")) {
+			t.Errorf("NewConstraint(%q) should not match a prerelease version", s)
+		}
+	}
+	if _, err := NewConstraint("1.2.3 ||"); err == nil {
+		t.Error("NewConstraint with an empty OR group should still error")
+	}
+}
